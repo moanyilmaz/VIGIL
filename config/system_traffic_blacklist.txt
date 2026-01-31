@@ -1,0 +1,21 @@
+# 鸿蒙系统域名黑名单
+# 华为系统服务
+huawei.com
+hicloud.com
+vmall.com
+hwcloudtest.com
+dbankcloud.com
+dbankcloud.cn
+hihonor.com
+hispace.hicloud.com
+
+# 常见系统服务
+googleapis.com
+google.com
+gstatic.com
+googleusercontent.com
+
+# CDN 和基础设施
+cloudflare.com
+akamai.com
+fastly.com

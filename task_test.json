@@ -1,0 +1,37 @@
+{
+  "name": "check_pptv_privacy",
+  "package_name": "com.pplive.hwapp",
+  "steps": [
+    {
+      "instruction": "打开PP视频应用",
+      "wait_seconds": 5.0,
+      "description": "启动应用"
+    },
+    {
+      "instruction": "点击搜索图标或搜索框",
+      "wait_seconds": 3.0,
+      "description": "进入搜索页面"
+    },
+    {
+      "instruction": "在搜索框中输入'抗诉'并搜索",
+      "wait_seconds": 5.0,
+      "description": "搜索电视剧抗诉"
+    },
+    {
+      "instruction": "点击搜索结果中的电视剧'抗诉'",
+      "wait_seconds": 5.0,
+      "description": "进入电视剧详情页"
+    },
+    {
+      "instruction": "找到并点击第5集",
+      "wait_seconds": 10.0,
+      "description": "选择第五集"
+    },
+    {
+      "instruction": "等待视频开始播放",
+      "wait_seconds": 60.0,
+      "description": "播放视频1分钟"
+    }
+  ],
+  "description": "打开PP视频搜索电视剧抗诉并播放第五集1分钟"
+}
