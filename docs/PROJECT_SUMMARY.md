@@ -96,7 +96,7 @@ Uses [Open-AutoGLM](https://github.com/THUDM/AutoGLM), a vision-language AI agen
 ### 2. Traffic Capture & Filtering
 
 **Components**: 
-- `python_modules/traffic_capture/httpdump.py` - mitmproxy addon
+- `python_modules/traffic_capture/httpdump.py` - mitmproxy addon (VigilTrafficCapture)
 - `python_modules/traffic_capture/traffic_filter.py` - System traffic filtering
 - `python_modules/traffic_capture/content_decoder.py` - Encoding decoder
 
@@ -105,9 +105,27 @@ Uses [Open-AutoGLM](https://github.com/THUDM/AutoGLM), a vision-language AI agen
 - Automatic decoding of: gzip, base64, hex, URL encoding
 - System traffic blacklist (OS updates, telemetry, etc.)
 - Plaintext data extraction from requests/responses
+- **Warmup Blacklist**: Intelligent filtering of app initialization traffic
+
+**Warmup Blacklist Feature** (New):
+
+Before executing task steps, VIGIL runs a "warmup" phase:
+1. Launch app and capture traffic silently for 60 seconds
+2. Build a blacklist of initialization URLs and request signatures
+3. During task execution, filter out these baseline requests
+
+**Three-tier Matching Algorithm**:
+| Rule | Method | Example |
+|------|--------|---------|
+| 1 | Exact URL match | `http://api.com/init?v=1` |
+| 2 | Base URL match | `http://api.com/init` (ignores query) |
+| 3 | URL prefix + content signature | Same query params with different URL paths |
+
+This ensures only **task-relevant traffic** is analyzed, reducing noise from app startup behavior.
 
 **Blacklist Categories**:
 - HarmonyOS system domains (`*.hicloud.com`, `*.dbankcloud.com`)
+- Connectivity checks (`connectivitycheck.*.huawei.com`)
 - Analytics SDKs (when not target of analysis)
 - CDN and static resources
 
@@ -180,18 +198,24 @@ Unlike pure network monitoring, VIGIL knows **what user action triggered each re
 - Detecting "silent" data collection (no visible UI feedback)
 - Building user journey → data flow mappings
 
-### 2. Hybrid Detection Pipeline
+### 2. Warmup Blacklist with Content Signature Matching
+VIGIL's warmup phase captures app initialization traffic to build an intelligent blacklist:
+- **URL-based filtering**: Exact and base URL matching
+- **Content signature matching**: Requests with same query parameters but different URL paths are identified as duplicates
+- **Result**: Only task-triggered traffic is analyzed, eliminating startup noise
+
+### 3. Hybrid Detection Pipeline
 Combining static pattern matching with LLM analysis:
 - **Fast path**: Known patterns detected instantly (regex/keywords)
 - **Slow path**: Ambiguous data analyzed by LLM
 - **Result**: Balance between speed and accuracy
 
-### 3. Multi-Modal Analysis
+### 4. Multi-Modal Analysis
 - Network traffic (structured data)
 - Screenshots (visual context)
 - Device info (ground truth for matching)
 
-### 4. HarmonyOS-Specific Adaptations
+### 5. HarmonyOS-Specific Adaptations
 - HDC (HarmonyOS Device Connector) integration
 - HarmonyOS system traffic blacklist
 - Distributed device handling (tablet/phone collaboration scenarios)
@@ -269,8 +293,18 @@ cd E:\Projects\PrivacyGuard
 python -m autoglm_privacy.controller \
     --config task_test.json \
     --ip <DEVICE_IP> \
-    --apikey <AUTOGLM_API_KEY>
+    --apikey <AUTOGLM_API_KEY> \
+    --warmup 60
 ```
+
+### Command Line Arguments
+| Argument | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `--config` | Yes | - | Path to task definition JSON file |
+| `--ip` | Yes | - | Computer IP address for proxy connection |
+| `--apikey` | Yes | - | ZhipuAI API key for AutoGLM |
+| `--warmup` | No | 60 | Warmup duration in seconds (captures baseline traffic) |
+| `--port` | No | 8080 | Proxy port for mitmproxy |
 
 ### Configuration Files
 - `config/llm_config.json` - LLM API settings
