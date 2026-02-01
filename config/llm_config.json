@@ -1,7 +1,7 @@
 {
   "provider": "openrouter",
-  "api_key": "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",
-  "model": "google/gemini-2.5-flash",
+  "api_key": "xxx",
+  "model": "deepseek/deepseek-v3.2",
   "base_url": "https://openrouter.ai/api/v1",
   "max_tokens": 40000,
   "temperature": 0.3,
