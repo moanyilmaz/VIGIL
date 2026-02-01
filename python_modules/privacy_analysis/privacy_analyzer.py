@@ -19,7 +19,8 @@ from privacy_analysis.llm_query import PrivacyLLM
 class PrivacyAnalyzer:
     """Privacy Analyzer"""
     
-    def __init__(self, delay_seconds: float = 1.0, session_timestamp: str = None, device_info=None):
+    def __init__(self, delay_seconds: float = 1.0, session_timestamp: str = None, 
+                 device_info=None, package_name: str = None):
         """
         Initialize analyzer
         
@@ -27,13 +28,19 @@ class PrivacyAnalyzer:
             delay_seconds: Delay between LLM calls (seconds), prevents rate limiting
             session_timestamp: Session timestamp (optional, format: YYYYMMDD_HHMMSS)
             device_info: DeviceInfoExtractor instance (for static matching optimization)
+            package_name: App package name (for session output directory)
         """
         self.llm = PrivacyLLM()
         self.delay = delay_seconds
-        self.session_timestamp = session_timestamp
+        self.session_timestamp = session_timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.package_name = package_name
         self.results = []
         self.ptg_context = None  # PTG page context (shared across session)
         self.ptg = None  # PTG graph object (for per-page queries)
+        self.session_output_dir: Optional[Path] = None
+        
+        if package_name:
+            self._init_session_output_dir()
         
         # Set device info extractor (for static matching)
         if device_info:
@@ -49,6 +56,19 @@ class PrivacyAnalyzer:
         self.llm.set_device_info_extractor(extractor)
         if extractor.device_info:
             logger.info(f"[Device] Device info configured for static matching: {extractor.device_info.brand} {extractor.device_info.model}")
+    
+    def _init_session_output_dir(self):
+        if not self.package_name:
+            return
+        session_dir_name = f"{self.package_name}_{self.session_timestamp}"
+        self.session_output_dir = PRIVACY_ANALYSIS_DIR / "sessions" / session_dir_name
+        self.session_output_dir.mkdir(parents=True, exist_ok=True)
+        self.llm.set_session_output_dir(self.session_output_dir)
+        logger.info(f"[Output] Session output directory: {self.session_output_dir}")
+    
+    def set_package_name(self, package_name: str):
+        self.package_name = package_name
+        self._init_session_output_dir()
         
     def load_ptg(self, haptest_output_dir: Path, enrich_labels: bool = True) -> bool:
         """
@@ -299,6 +319,181 @@ class PrivacyAnalyzer:
         logger.info(f"[Search] Event analysis complete: {processed} events, {privacy_found} with privacy data")
         
         return results
+    
+    def _group_correlations_by_step(self, correlations: List[Dict]) -> Dict[str, Dict]:
+        step_groups = {}
+        
+        for corr in correlations:
+            event = corr.get('event', {})
+            event_id = event.get('eventId', '')
+            
+            if event_id.startswith('step_'):
+                parts = event_id.split('_', 2)
+                if len(parts) >= 2:
+                    step_num = parts[1]
+                    step_id = f"step_{step_num}"
+                else:
+                    step_id = event_id
+            else:
+                step_id = 'other'
+            
+            if step_id not in step_groups:
+                step_groups[step_id] = {
+                    'step_id': step_id,
+                    'step_name': event.get('pageName', step_id),
+                    'correlations': []
+                }
+            
+            step_groups[step_id]['correlations'].append(corr)
+            
+            if event.get('pageName') and step_groups[step_id]['step_name'] == step_id:
+                step_groups[step_id]['step_name'] = event.get('pageName')
+        
+        return step_groups
+
+    def _analyze_single_step(self, step_info: Dict, index: int, total: int) -> Dict:
+        step_id = step_info['step_id']
+        step_name = step_info['step_name']
+        correlations = step_info['correlations']
+        
+        try:
+            event_ptg_context = self.ptg_context
+            if self.ptg and correlations:
+                screenshot_path = correlations[0].get('event', {}).get('screenshotPath')
+                if screenshot_path:
+                    from correlation.ptg_parser import get_page_context_for_prompt
+                    event_ptg_context = get_page_context_for_prompt(self.ptg, screenshot_path)
+            
+            result = self.llm.analyze_step(
+                step_id=step_id,
+                step_name=step_name,
+                correlations=correlations,
+                ptg_context=event_ptg_context
+            )
+            
+            result['_index'] = index
+            return result
+            
+        except Exception as e:
+            logger.error(f"Step {step_id} analysis failed: {e}")
+            return {
+                "step_id": step_id,
+                "step_name": step_name,
+                "privacy_instances": [],
+                "details": [],
+                "collected_data": [],
+                "summary": {"total_data_types": 0, "purposes_identified": [], "brief": f"Analysis failed: {str(e)}"},
+                "error": str(e),
+                "traffic_count": len(correlations),
+                "_index": index
+            }
+
+    def _analyze_steps_parallel(self, step_groups: Dict[str, Dict], max_workers: int = 8) -> List[Dict]:
+        if not step_groups:
+            return []
+        
+        step_list = sorted(step_groups.values(), key=lambda x: x['step_id'])
+        total = len(step_list)
+        logger.info(f"[Step] Analyzing {total} steps in parallel (max_workers={max_workers})...")
+        
+        results = []
+        processed = 0
+        privacy_found = 0
+        
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_index = {
+                executor.submit(self._analyze_single_step, step_info, i, total): i
+                for i, step_info in enumerate(step_list, 1)
+            }
+            
+            for future in as_completed(future_to_index):
+                result = future.result()
+                results.append(result)
+                processed += 1
+                
+                if result.get('privacy_instances'):
+                    privacy_found += 1
+                
+                if processed % 5 == 0 or processed == total:
+                    logger.info(f"[Step] Step analysis progress: {processed}/{total} done, {privacy_found} with privacy data")
+        
+        results.sort(key=lambda x: x.get('_index', 0))
+        
+        for result in results:
+            result.pop('_index', None)
+            step_id = result.get('step_id', 'unknown')
+            traffic_count = result.get('traffic_count', 0)
+            if result.get('privacy_instances'):
+                logger.success(f"  [OK] {step_id} ({traffic_count} traffic): {', '.join(result['privacy_instances'])}")
+        
+        logger.info(f"[Step] Step analysis complete: {processed} steps, {privacy_found} with privacy data")
+        
+        return results
+
+    def analyze_file_by_step(self, correlation_file: Path, haptest_output_dir: Optional[Path] = None) -> List[Dict]:
+        if not correlation_file.exists():
+            logger.error(f"Correlation file not found: {correlation_file}")
+            return []
+        
+        if haptest_output_dir:
+            self.load_ptg(haptest_output_dir)
+        
+        try:
+            data = json.loads(correlation_file.read_text(encoding='utf-8'))
+        except Exception as e:
+            logger.error(f"Failed to load correlation file: {e}")
+            return []
+        
+        correlations = data.get('correlations', [])
+        metadata = data.get('metadata', {})
+        
+        if not self.package_name and metadata.get('package_name'):
+            self.set_package_name(metadata.get('package_name'))
+        
+        step_groups = self._group_correlations_by_step(correlations)
+        
+        logger.info("=" * 60)
+        logger.info("Privacy Analysis Started (Step-Based)")
+        logger.info("=" * 60)
+        logger.info(f"Correlation file: {correlation_file.name}")
+        logger.info(f"Total correlations: {len(correlations)}")
+        logger.info(f"Grouped into {len(step_groups)} steps")
+        logger.info(f"Total requests: {metadata.get('total_requests', 0)}")
+        if self.session_output_dir:
+            logger.info(f"Output directory: {self.session_output_dir}")
+        logger.info("=" * 60)
+        
+        logger.info("\n[Start] Phase 1: Parallel screenshot preprocessing...")
+        preprocess_start = time.time()
+        screenshot_results = self._preprocess_screenshots_parallel(correlations, max_workers=16)
+        preprocess_time = time.time() - preprocess_start
+        logger.info(f"[Time] Screenshot preprocessing took {preprocess_time:.1f}s")
+        
+        logger.info("\n[Step] Phase 2: Step-based analysis...")
+        analysis_start = time.time()
+        
+        self.results = self._analyze_steps_parallel(step_groups, max_workers=8)
+        
+        analysis_time = time.time() - analysis_start
+        total_time = time.time() - preprocess_start
+        
+        skipped_steps = sum(1 for r in self.results if r.get('skipped_llm') or r.get('skipped'))
+        llm_calls = len(self.results) - skipped_steps
+        
+        logger.info("\n" + "=" * 60)
+        logger.info("[Stats] Analysis Performance Summary")
+        logger.info("=" * 60)
+        logger.info(f"  Total correlations: {len(correlations)}")
+        logger.info(f"  Total steps: {len(step_groups)}")
+        logger.info(f"  Steps skipped (static match/no data): {skipped_steps}")
+        logger.info(f"  LLM calls made: {llm_calls}")
+        logger.info(f"  Screenshot preprocessing time: {preprocess_time:.1f}s")
+        logger.info(f"  Step analysis time: {analysis_time:.1f}s")
+        logger.info(f"  Total time: {total_time:.1f}s")
+        logger.info("=" * 60)
+        
+        logger.info(f"\n[OK] Analysis complete: {len(self.results)} steps processed")
+        return self.results
         
     def analyze_file(self, correlation_file: Path, haptest_output_dir: Optional[Path] = None) -> List[Dict]:
         """
@@ -407,10 +602,11 @@ class PrivacyAnalyzer:
                 purpose_counts[purpose] = purpose_counts.get(purpose, 0) + 1
                 
                 # Collect all data items for manifest generation
+                # Support both event-based and step-based results
                 all_collected_data.append({
-                    "event_id": result['event_id'],
-                    "event_type": result['event_type'],
-                    "page_name": result['page_name'],
+                    "event_id": result.get('event_id') or result.get('step_id', 'unknown'),
+                    "event_type": result.get('event_type') or result.get('step_name', 'step'),
+                    "page_name": result.get('page_name', ''),
                     "data_type": detail.get('data_type', detail.get('type', 'Unknown')),
                     "value_sample": detail.get('value_sample', detail.get('value', '')),
                     "collection_point": detail.get('collection_point', detail.get('location', '')),

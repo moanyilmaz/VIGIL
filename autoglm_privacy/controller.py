@@ -772,7 +772,7 @@ class VigilController:
     
     def analyze_privacy(self) -> Optional[dict]:
         logger.info("\n" + "=" * 60)
-        logger.info("Step 5: Analyzing Privacy Data")
+        logger.info("Step 5: Analyzing Privacy Data (Step-Based)")
         logger.info("=" * 60)
         
         try:
@@ -787,34 +787,37 @@ class VigilController:
                         step_data = json.load(f)
                     
                     correlations = []
-                    all_correlated_traffic_ids = set()
                     
-                    # First, create correlations for traffic matched to steps
                     for corr in step_data.get('correlations', []):
-                        for req in corr.get('requests', []):
-                            traffic_id = req.get('traffic_id', '')
-                            all_correlated_traffic_ids.add(traffic_id)
-                            # Extract plaintext data for LLM analysis
+                        step_idx = corr.get('step_index', 0)
+                        step_requests = corr.get('requests', [])
+                        
+                        if not step_requests:
+                            continue
+                        
+                        for req in step_requests:
                             if 'plaintext' not in req or not req.get('plaintext'):
                                 req['plaintext'] = extract_plaintext_data(req)
-                            # Build plaintext_data in the format expected by LLM analyzer
-                            plaintext_data = _build_plaintext_data([req])
-                            correlations.append({
-                                "event": {
-                                    "eventId": f"step_{corr['step_index']}_{traffic_id}",
-                                    "eventType": "autoglm_step",
-                                    "pageName": corr.get('instruction', 'Unknown step')[:50],
-                                    "timestamp": req.get('timestamp', 0)
-                                },
-                                "requests": [req],
-                                "plaintext_data": plaintext_data,
-                                "request_count": 1
-                            })
+                        
+                        plaintext_data = _build_plaintext_data(step_requests)
+                        
+                        first_req = step_requests[0] if step_requests else {}
+                        correlations.append({
+                            "event": {
+                                "eventId": f"step_{step_idx}",
+                                "eventType": "autoglm_step",
+                                "pageName": corr.get('instruction', 'Unknown step')[:50],
+                                "timestamp": first_req.get('timestamp', 0)
+                            },
+                            "requests": step_requests,
+                            "plaintext_data": plaintext_data,
+                            "request_count": len(step_requests)
+                        })
+                        
+                        logger.info(f"  Step {step_idx}: {len(step_requests)} requests bundled")
                     
-                    # If no correlations were created, load all traffic from the filtered file
-                    # This ensures privacy analysis runs even when time-based matching fails
                     if not correlations:
-                        logger.warning("[WARN] No time-matched correlations found, loading all traffic for analysis")
+                        logger.warning("[WARN] No step correlations found, loading all traffic")
                         app_name = self.package_name.split('.')[-1]
                         traffic_file = TRAFFIC_FILTERED_DIR / f"{self.package_name}-{app_name}-{self.session_timestamp}-simple.json"
                         
@@ -829,38 +832,38 @@ class VigilController:
                                 traffic_data = json.load(f)
                             
                             traffic_items = traffic_data.get('traffic', [])
-                            logger.info(f"Loading {len(traffic_items)} traffic items for privacy analysis")
+                            logger.info(f"Loading {len(traffic_items)} traffic items as single batch")
                             
-                            for idx, req in enumerate(traffic_items):
-                                traffic_id = req.get('traffic_id', f'req_{idx}')
-                                # Extract plaintext data for LLM analysis
+                            for req in traffic_items:
                                 if 'plaintext' not in req or not req.get('plaintext'):
                                     req['plaintext'] = extract_plaintext_data(req)
-                                # Build plaintext_data in the format expected by LLM analyzer
-                                plaintext_data = _build_plaintext_data([req])
-                                correlations.append({
-                                    "event": {
-                                        "eventId": f"session_{self.session_timestamp}_{traffic_id}",
-                                        "eventType": "autoglm_session",
-                                        "pageName": f"AutoGLM Session - {self.task_path.name}",
-                                        "timestamp": req.get('timestamp', 0)
-                                    },
-                                    "requests": [req],
-                                    "plaintext_data": plaintext_data,
-                                    "request_count": 1
-                                })
+                            
+                            plaintext_data = _build_plaintext_data(traffic_items)
+                            first_req = traffic_items[0] if traffic_items else {}
+                            correlations.append({
+                                "event": {
+                                    "eventId": f"session_{self.session_timestamp}",
+                                    "eventType": "autoglm_session",
+                                    "pageName": f"AutoGLM Session - {self.task_path.name}",
+                                    "timestamp": first_req.get('timestamp', 0)
+                                },
+                                "requests": traffic_items,
+                                "plaintext_data": plaintext_data,
+                                "request_count": len(traffic_items)
+                            })
                     
-                    total_requests = step_data.get('total_requests', len(correlations))
+                    total_requests = sum(c.get('request_count', 0) for c in correlations)
                     full_correlation = {
                         "metadata": {
                             "total_correlations": len(correlations),
                             "total_requests": total_requests,
-                            "mode": "autoglm_step"
+                            "package_name": self.package_name,
+                            "mode": "autoglm_step_bundled"
                         },
                         "correlations": correlations
                     }
                     
-                    logger.info(f"Created {len(correlations)} correlations for privacy analysis")
+                    logger.info(f"Created {len(correlations)} step-bundled correlations ({total_requests} total requests)")
                     
                     with open(correlation_file, 'w', encoding='utf-8') as f:
                         json.dump(full_correlation, f, ensure_ascii=False, indent=2)
@@ -872,10 +875,11 @@ class VigilController:
             analyzer = PrivacyAnalyzer(
                 delay_seconds=1.0,
                 session_timestamp=self.session_timestamp,
-                device_info=self.device_info
+                device_info=self.device_info,
+                package_name=self.package_name
             )
             
-            analyzer.analyze_file(correlation_file)
+            analyzer.analyze_file_by_step(correlation_file)
             report = analyzer.generate_report(self.package_name)
             
             logger.success("[OK] Privacy analysis completed")

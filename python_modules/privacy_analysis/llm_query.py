@@ -69,6 +69,8 @@ class PrivacyLLM:
         # Device info extractor (for static matching)
         self.device_info_extractor = device_info_extractor
         
+        self.session_output_dir: Optional[Path] = None
+        
     def set_device_info_extractor(self, extractor):
         """
         Set device info extractor
@@ -79,6 +81,11 @@ class PrivacyLLM:
         self.device_info_extractor = extractor
         if extractor and extractor.match_patterns:
             logger.info(f"[Link] Device info extractor set with {len(extractor.match_patterns)} match patterns")
+    
+    def set_session_output_dir(self, output_dir: Path):
+        self.session_output_dir = output_dir
+        output_dir.mkdir(parents=True, exist_ok=True)
+        logger.info(f"[Output] Session output directory: {output_dir}")
         
     def _init_vision_llm(self):
         """
@@ -960,63 +967,6 @@ Focus on helping developers understand WHAT data their app collects and WHY, not
                     logger.debug(f"   - {m['data_type']}: {m['value_sample']} ({m['collection_point']})")
                 static_matched.extend(keyword_matched)
         
-        # ============= Smart Skip Optimization =============
-        # Only skip LLM if static matching already found privacy data AND there's no complex data to analyze.
-        # IMPORTANT: Do NOT skip just because of "minimal traffic" - even small requests can contain privacy data
-        # like deviceId, deviceBoard, osVersion etc.
-        skip_llm = False
-        skip_reason = None
-        
-        # Check if request has data to analyze
-        has_post_data = bool(plaintext.get('post_data')) or bool(plaintext.get('decoded_bodies'))
-        has_query_params = bool(plaintext.get('query_params'))
-        has_images = any(req.get('response_body', '').startswith('data:image') for req in requests)
-        # Also check for content_json which contains actual request body data
-        has_content_json = any(
-            req.get('plaintext', {}).get('content_json') or req.get('content_json')
-            for req in requests
-        )
-        # Check if any request has non-empty content
-        has_request_content = any(
-            req.get('content') and len(str(req.get('content', ''))) > 10
-            for req in requests
-        )
-        
-        has_meaningful_data = has_post_data or has_query_params or has_images or has_content_json or has_request_content
-        
-        # Only skip if static matching found results AND there's no complex data needing LLM
-        if static_matched and not has_meaningful_data:
-            skip_llm = True
-            skip_reason = "static_match_sufficient"
-            logger.info(f"⚡ Event {event_id}: Skipping LLM (static match sufficient, no complex data)")
-        
-        # REMOVED: "minimal_traffic" skip logic
-        # Even small requests can contain privacy-sensitive data (deviceId, deviceBoard, etc.)
-        # All traffic with data should be analyzed by LLM
-        
-        if skip_llm:
-            # If static matching already found privacy data,
-            # and no complex content needs LLM analysis,
-            # consider skipping LLM call
-            result = {
-                "privacy_instances": list(set(item['data_type'] for item in static_matched)),
-                "details": static_matched,
-                "collected_data": static_matched,
-                "summary": {
-                    "total_data_types": len(static_matched),
-                    "purposes_identified": list(set(item.get('purpose', 'Unknown') for item in static_matched)),
-                    "brief": f"Analyzed via static matching only ({skip_reason})"
-                },
-                "skipped_llm": True,
-                "skip_reason": skip_reason,
-                "static_matched_count": len(static_matched)
-            }
-            if screenshot_path:
-                result['screenshot_path'] = screenshot_path
-            if screenshot_analysis:
-                result['screenshot_analysis'] = screenshot_analysis
-            return result
-        
         for attempt in range(retry + 1):
             try:
                 prompt = self.build_prompt(
@@ -1157,6 +1107,441 @@ Focus on helping developers understand WHAT data their app collects and WHY, not
             pass
         
         raise ValueError(f"Failed to extract JSON from LLM response: {text[:200]}")
+
+    def _merge_plaintext_data(self, correlations: List[Dict]) -> Dict:
+        merged = {
+            'urls': [],
+            'query_params': {},
+            'headers': {},
+            'post_data': [],
+            'decoded_bodies': []
+        }
+        
+        for corr in correlations:
+            plaintext = corr.get('plaintext_data', {})
+            
+            if plaintext.get('urls'):
+                merged['urls'].extend(plaintext['urls'])
+            
+            if plaintext.get('query_params'):
+                for key, values in plaintext['query_params'].items():
+                    if key not in merged['query_params']:
+                        merged['query_params'][key] = []
+                    if isinstance(values, list):
+                        merged['query_params'][key].extend(values)
+                    else:
+                        merged['query_params'][key].append(values)
+            
+            if plaintext.get('headers'):
+                for key, values in plaintext['headers'].items():
+                    if key not in merged['headers']:
+                        merged['headers'][key] = []
+                    if isinstance(values, list):
+                        merged['headers'][key].extend(values)
+                    else:
+                        merged['headers'][key].append(values)
+            
+            if plaintext.get('post_data'):
+                merged['post_data'].extend(plaintext['post_data'])
+            
+            if plaintext.get('decoded_bodies'):
+                merged['decoded_bodies'].extend(plaintext['decoded_bodies'])
+        
+        merged['urls'] = list(set(merged['urls']))
+        return merged
+
+    def _collect_all_requests(self, correlations: List[Dict]) -> List[Dict]:
+        all_requests = []
+        for corr in correlations:
+            all_requests.extend(corr.get('requests', []))
+        return all_requests
+
+    def build_prompt_for_step(self, step_id: str, step_name: str, correlations: List[Dict], 
+                               screenshot_analysis: Optional[Dict] = None, 
+                               ptg_context: Optional[Dict] = None) -> str:
+        all_requests = self._collect_all_requests(correlations)
+        merged_plaintext = self._merge_plaintext_data(correlations)
+        
+        privacy_list = "\n".join([f"  - {t}" for t in PRIVACY_CATEGORIES])
+        
+        prompt = f"""## Role
+You are a mobile application privacy analyst helping developers generate privacy manifests (privacy declarations). Your task is to identify what personal data the app collects and infer the likely purpose/usage of each data collection.
+
+## Task
+Analyze the following app runtime record (UI step + associated network requests) and:
+1. Identify all privacy-sensitive data types being collected/transmitted
+2. Infer the **purpose/usage** of each data collection based on context (UI page, API endpoint, request parameters, etc.)
+
+Your output will be used to generate a privacy manifest that declares "what data is collected" and "why it is collected".
+
+## Privacy Data Types to Identify
+{privacy_list}
+
+## Common Data Collection Purposes (for reference)
+  - Analytics: App usage statistics, crash reporting, performance monitoring
+  - Advertising: Ad targeting, ad attribution, marketing campaigns
+  - Authentication: User login, session management, account verification
+  - Personalization: Content recommendations, user preferences
+  - Functionality: Core app features that require the data
+  - Third-party SDK: Data collected by integrated SDKs
+  - Unknown: Purpose cannot be determined from available context
+
+## Runtime Record
+
+### UI Step
+- Step ID: {step_id}
+- Step Name: {step_name}
+- Total Traffic Records: {len(correlations)}
+"""
+        
+        if ptg_context:
+            prompt += f"""
+### App Navigation Context (from Page Transition Graph)
+- App Structure: {ptg_context.get('app_structure', 'Unknown')}
+"""
+            if ptg_context.get('navigation_summary'):
+                prompt += f"- Main Navigation Flow: {ptg_context['navigation_summary']}\n"
+        
+        if screenshot_analysis and not screenshot_analysis.get('error'):
+            prompt += f"""
+### Screenshot Analysis (by Vision Model)
+- Page Type: {screenshot_analysis.get('page_type', 'unknown')}
+- Page Description: {screenshot_analysis.get('page_description', '')}
+- UI Elements: {', '.join(screenshot_analysis.get('ui_elements', [])[:10])}
+- Potential Privacy Elements: {', '.join(screenshot_analysis.get('potential_privacy', []))}
+"""
+        
+        unique_hosts = set()
+        for corr in correlations:
+            for req in corr.get('requests', []):
+                if req.get('host'):
+                    unique_hosts.add(req.get('host'))
+        
+        prompt += f"""
+### Network Traffic Summary
+- Total Requests: {len(all_requests)}
+- Unique Hosts: {len(unique_hosts)}
+"""
+        
+        if merged_plaintext and any(merged_plaintext.values()):
+            deduped_plaintext = self._deduplicate_plaintext_data(merged_plaintext)
+            
+            prompt += "\n### Extracted Plaintext Data (deduplicated from all traffic)\n"
+            prompt += "The following data was extracted from all network requests in this step. Analyze these to identify privacy-sensitive information.\n\n"
+            
+            if deduped_plaintext.get('urls'):
+                urls = deduped_plaintext['urls']
+                prompt += f"**Target URLs ({len(urls)} unique):**\n"
+                for url in urls[:50]:
+                    prompt += f"  - {url}\n"
+                if len(urls) > 50:
+                    prompt += f"  ... and {len(urls) - 50} more\n"
+                prompt += "\n"
+            
+            if deduped_plaintext.get('query_params'):
+                prompt += f"**Query Parameters:**\n```json\n{json.dumps(deduped_plaintext['query_params'], ensure_ascii=False, indent=2)}\n```\n\n"
+            
+            if deduped_plaintext.get('headers'):
+                headers = deduped_plaintext['headers']
+                privacy_header_keys = [
+                    'user-agent', 'authorization', 'cookie', 'x-device-id', 
+                    'x-request-id', 'x-client-id', 'x-user-id', 'x-token',
+                    'x-udid', 'x-imei', 'x-oaid', 'device-id', 'device-info'
+                ]
+                privacy_relevant_headers = {}
+                for key, value in headers.items():
+                    if any(pk in key.lower() for pk in privacy_header_keys):
+                        privacy_relevant_headers[key] = value
+                
+                if privacy_relevant_headers:
+                    prompt += f"**Key Headers (may contain device/user identifiers):**\n```json\n{json.dumps(privacy_relevant_headers, ensure_ascii=False, indent=2)}\n```\n\n"
+            
+            if deduped_plaintext.get('post_data'):
+                post_data = deduped_plaintext['post_data']
+                prompt += f"**POST Data ({len(post_data)} unique bodies):**\n"
+                for i, data in enumerate(post_data[:30], 1):
+                    if isinstance(data, (dict, list)):
+                        data_str = json.dumps(data, ensure_ascii=False)
+                    else:
+                        data_str = str(data)
+                    if len(data_str) > 2000:
+                        data_str = data_str[:2000] + "... [truncated]"
+                    prompt += f"  {i}. {data_str}\n"
+                if len(post_data) > 30:
+                    prompt += f"  ... and {len(post_data) - 30} more\n"
+                prompt += "\n"
+            
+            if deduped_plaintext.get('decoded_bodies'):
+                decoded = deduped_plaintext['decoded_bodies']
+                prompt += f"**Decoded Request Bodies ({len(decoded)} unique):**\n"
+                for i, data in enumerate(decoded[:30], 1):
+                    if isinstance(data, (dict, list)):
+                        data_str = json.dumps(data, ensure_ascii=False)
+                    else:
+                        data_str = str(data)
+                    if len(data_str) > 2000:
+                        data_str = data_str[:2000] + "... [truncated]"
+                    prompt += f"  {i}. {data_str}\n"
+                if len(decoded) > 30:
+                    prompt += f"  ... and {len(decoded) - 30} more\n"
+                prompt += "\n"
+        else:
+            prompt += "\n### Extracted Plaintext Data\nNo plaintext data extracted from network requests.\n"
+        
+        image_analysis_results = self._analyze_image_responses(all_requests)
+        if image_analysis_results:
+            prompt += "\n### Image Response Analysis (by Vision Model)\n"
+            prompt += "The following images were retrieved by the app and analyzed for privacy-relevant content:\n\n"
+            for i, img_result in enumerate(image_analysis_results[:10], 1):
+                prompt += f"**Image {i}:** {img_result.get('url', 'Unknown URL')}\n"
+                if img_result.get('description'):
+                    prompt += f"  - Description: {img_result['description']}\n"
+                if img_result.get('text_content'):
+                    prompt += f"  - Text in Image: {img_result['text_content']}\n"
+                if img_result.get('privacy_elements'):
+                    privacy_items = img_result['privacy_elements']
+                    if isinstance(privacy_items, list) and len(privacy_items) > 0:
+                        prompt += f"  - Privacy Data Found:\n"
+                        for item in privacy_items:
+                            if isinstance(item, dict):
+                                ptype = item.get('type', 'unknown')
+                                pvalue = item.get('value', '')
+                                pconf = item.get('confidence', '')
+                                prompt += f"    * [{ptype}] {pvalue}"
+                                if pconf:
+                                    prompt += f" (confidence: {pconf})"
+                                prompt += "\n"
+                            else:
+                                prompt += f"    * {item}\n"
+                prompt += "\n"
+        
+        prompt += """
+## Output Requirements
+
+Analyze the above data and return a JSON object suitable for generating a **privacy manifest**:
+
+```json
+{
+  "collected_data": [
+    {
+      "data_type": "privacy data type (from the list above)",
+      "value_sample": "example value found (masked if sensitive, e.g., 189****5303)",
+      "collection_point": "where collected (e.g., query param 'username' in POST data)",
+      "purpose": "inferred purpose (Analytics/Advertising/Authentication/Personalization/Functionality/Third-party SDK/Unknown)",
+      "purpose_detail": "specific explanation of why this data appears to be collected",
+      "data_recipient": "who receives this data (e.g., app backend, analytics service, ad network)",
+      "confidence": "high/medium/low"
+    }
+  ],
+  "summary": {
+    "total_data_types": 3,
+    "purposes_identified": ["Authentication", "Analytics"],
+    "brief": "Brief summary of data collection behavior observed"
+  }
+}
+```
+
+**Guidelines:**
+1. Only include data types that are **ACTUALLY PRESENT AS PLAINTEXT VALUES** in the network traffic (URL, query params, headers, or request body)
+2. Infer purpose from context: page name, API endpoint pattern, request parameters, SDK signatures
+3. Mask sensitive values (e.g., phone: 189****5303, not full number)
+4. If purpose cannot be determined, use "Unknown" but still report the data collection
+5. If NO privacy data is found, return: `{"collected_data": [], "summary": {"total_data_types": 0, "purposes_identified": [], "brief": "No personal data collection detected"}}`
+
+**IMPORTANT - What does NOT count as privacy data collection:**
+- **IP Address**: Do NOT report IP address unless it appears as an explicit plaintext value (e.g., "ip=192.168.1.1" in query params). The fact that IP addresses are inherently transmitted for network communication does NOT count.
+- **Encrypted/Encoded data**: If the request body is encrypted or Base64 encoded and cannot be decoded to reveal plaintext personal data, do NOT speculate about what might be inside.
+
+Only report data that is **explicitly visible as plaintext** in the traffic (e.g., "device_id=xxx", "phone=138xxxx", "imei=xxx").
+
+Focus on helping developers understand WHAT data their app collects and WHY, not on security risk assessment.
+"""
+        
+        return prompt
+
+    def analyze_step(self, step_id: str, step_name: str, correlations: List[Dict], 
+                     retry: int = 2, use_vision: bool = True, 
+                     ptg_context: Optional[Dict] = None) -> Dict:
+        if not correlations:
+            logger.info(f"[Skip] Step {step_id}: No correlations, skipping LLM analysis")
+            return {
+                "step_id": step_id,
+                "step_name": step_name,
+                "privacy_instances": [],
+                "details": [],
+                "collected_data": [],
+                "summary": {
+                    "total_data_types": 0,
+                    "purposes_identified": [],
+                    "brief": "No traffic associated with this step"
+                },
+                "skipped": True,
+                "skip_reason": "no_correlations"
+            }
+        
+        all_requests = self._collect_all_requests(correlations)
+        if not all_requests:
+            logger.info(f"[Skip] Step {step_id}: No network requests, skipping LLM analysis")
+            return {
+                "step_id": step_id,
+                "step_name": step_name,
+                "privacy_instances": [],
+                "details": [],
+                "collected_data": [],
+                "summary": {
+                    "total_data_types": 0,
+                    "purposes_identified": [],
+                    "brief": "No network requests in this step"
+                },
+                "skipped": True,
+                "skip_reason": "no_network_requests"
+            }
+        
+        screenshot_path = None
+        screenshot_analysis = None
+        for corr in correlations:
+            sp = corr.get('event', {}).get('screenshotPath')
+            if sp and os.path.exists(sp):
+                screenshot_path = sp
+                break
+        
+        if use_vision and screenshot_path:
+            try:
+                from .vision_llm import get_vision_llm
+                vision_llm = get_vision_llm()
+                result = vision_llm.analyze_screenshot(screenshot_path)
+                if result.get('success'):
+                    screenshot_analysis = result
+                    logger.info(f"[Screenshot] Generated screenshot analysis for step {step_id}")
+            except BaseException as e:
+                logger.warning(f"Vision LLM analysis failed (ignored): {e}")
+        
+        merged_plaintext = self._merge_plaintext_data(correlations)
+        static_matched = []
+        
+        if self.device_info_extractor and merged_plaintext:
+            device_matched = self._match_device_info_in_plaintext(merged_plaintext)
+            if device_matched:
+                logger.info(f"[Link] Step {step_id}: {len(device_matched)} privacy instances matched via static device info")
+                static_matched.extend(device_matched)
+        
+        if merged_plaintext:
+            keyword_matched = self._match_privacy_keywords(merged_plaintext)
+            if keyword_matched:
+                logger.info(f"[Key] Step {step_id}: {len(keyword_matched)} privacy instances matched via keyword patterns")
+                static_matched.extend(keyword_matched)
+        
+        persist_io = bool(self.config.get('persist_llm_io', False))
+        
+        for attempt in range(retry + 1):
+            try:
+                prompt = self.build_prompt_for_step(
+                    step_id, step_name, correlations,
+                    screenshot_analysis=screenshot_analysis,
+                    ptg_context=ptg_context
+                )
+                
+                if persist_io and self.session_output_dir:
+                    ts = int(time.time() * 1000)
+                    prompt_file = self.session_output_dir / f"{step_id}.prompt.txt"
+                    prompt_file.write_text(prompt, encoding='utf-8')
+                
+                logger.debug(f"Analyzing step {step_id} (attempt {attempt + 1}/{retry + 1})")
+                
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": "You are a privacy analyst helping developers generate privacy manifests. Analyze app network traffic to identify collected personal data types and their purposes."
+                        },
+                        {
+                            "role": "user",
+                            "content": prompt
+                        }
+                    ],
+                    temperature=self.temperature,
+                    max_tokens=self.max_tokens,
+                    timeout=self.timeout
+                )
+                
+                result_text = response.choices[0].message.content
+                
+                if persist_io and self.session_output_dir:
+                    response_file = self.session_output_dir / f"{step_id}.response.txt"
+                    response_file.write_text(result_text or '', encoding='utf-8')
+                
+                result = self._extract_json(result_text)
+                
+                if not isinstance(result, dict):
+                    raise ValueError("LLM returned non-dict result")
+                
+                if 'collected_data' not in result:
+                    result['collected_data'] = []
+                if 'summary' not in result:
+                    result['summary'] = {"total_data_types": 0, "purposes_identified": [], "brief": ""}
+                
+                if static_matched:
+                    llm_types = set(item.get('data_type', '') for item in result.get('collected_data', []))
+                    for static_item in static_matched:
+                        if static_item['data_type'] not in llm_types:
+                            result['collected_data'].append(static_item)
+                            llm_types.add(static_item['data_type'])
+                        else:
+                            for item in result['collected_data']:
+                                if item.get('data_type') == static_item['data_type']:
+                                    item['static_verified'] = True
+                                    item['static_value'] = static_item['value_sample']
+                                    break
+                    result['static_matched_count'] = len(static_matched)
+                
+                result['step_id'] = step_id
+                result['step_name'] = step_name
+                result['privacy_instances'] = list(set(
+                    item.get('data_type', '') for item in result.get('collected_data', [])
+                ))
+                result['details'] = result.get('collected_data', [])
+                result['traffic_count'] = len(all_requests)
+                result['request_count'] = len(all_requests)
+                
+                if screenshot_path:
+                    result['screenshot_path'] = screenshot_path
+                if screenshot_analysis:
+                    result['screenshot_analysis'] = screenshot_analysis
+                
+                logger.info(f"[OK] Step {step_id}: {len(result['privacy_instances'])} privacy instances found from {len(all_requests)} requests")
+                
+                return result
+                
+            except Exception as e:
+                logger.warning(f"LLM analysis failed (attempt {attempt + 1}): {e}")
+                if attempt < retry:
+                    time.sleep(2)
+                else:
+                    logger.error(f"[ERROR] Step {step_id}: All retry attempts failed")
+                    return {
+                        "step_id": step_id,
+                        "step_name": step_name,
+                        "privacy_instances": [],
+                        "details": [],
+                        "collected_data": [],
+                        "error": str(e),
+                        "summary": {"total_data_types": 0, "purposes_identified": [], "brief": f"Analysis failed: {str(e)}"},
+                        "traffic_count": len(all_requests),
+                        "request_count": len(all_requests)
+                    }
+        
+        return {
+            "step_id": step_id,
+            "step_name": step_name,
+            "privacy_instances": [],
+            "details": [],
+            "collected_data": [],
+            "error": "Unknown error",
+            "summary": {"total_data_types": 0, "purposes_identified": [], "brief": "Analysis failed"},
+            "traffic_count": len(all_requests),
+            "request_count": len(all_requests)
+        }
 
 
 # def test_llm():

@@ -29,9 +29,9 @@
     },
     {
       "instruction": "等待视频开始播放",
-      "wait_seconds": 60.0,
-      "description": "播放视频1分钟"
+      "wait_seconds": 10.0,
+      "description": "播放视频10秒钟"
     }
   ],
-  "description": "打开PP视频搜索电视剧抗诉并播放第五集1分钟"
+  "description": "打开PP视频搜索电视剧抗诉并播放第五集10秒钟"
 }

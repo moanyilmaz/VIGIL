@@ -635,9 +635,10 @@ class MainController:
             analyzer = PrivacyAnalyzer(
                 delay_seconds=1.0, 
                 session_timestamp=self.session_timestamp,
-                device_info=self.device_info
+                device_info=self.device_info,
+                package_name=self.package_name
             )
-            analyzer.analyze_file(correlation_file, haptest_output_dir=haptest_output_dir)
+            analyzer.analyze_file_by_step(correlation_file, haptest_output_dir=haptest_output_dir)
             report = analyzer.generate_report(self.package_name)
             
             logger.success("[OK] Privacy analysis completed")
